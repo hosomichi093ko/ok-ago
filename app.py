@@ -2,6 +2,8 @@ import streamlit as st
 import streamlit.components.v1 as components
 import psycopg, pyotp, qrcode, secrets, hashlib, io, json, calendar, re, html, time, operator, ast
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
+from functools import lru_cache
 from argon2 import PasswordHasher
 from datetime import datetime, date, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -16,8 +18,11 @@ from streamlit_quill import st_quill
 st.set_page_config(page_title='OK-AGO',page_icon='▦',layout='wide')
 TZ=ZoneInfo('Asia/Tokyo'); ADMIN='kosuke.oku'; ph=PasswordHasher()
 def now(): return datetime.now(TZ)
+@st.cache_resource
+def pool():
+    return ConnectionPool(st.secrets['DATABASE_URL'], min_size=0, max_size=5, kwargs={'prepare_threshold':None}, open=True)
 def db(sql,args=(),fetch=False):
-    with psycopg.connect(st.secrets['DATABASE_URL']) as c:
+    with pool().connection() as c:
         with c.cursor() as cur:
             cur.execute(sql,args)
             return cur.fetchall() if fetch else None
@@ -28,6 +33,7 @@ def init():
     CREATE TABLE IF NOT EXISTS ago_items (id text PRIMARY KEY, owner text REFERENCES ago_users ON DELETE CASCADE, kind text, data jsonb);
     CREATE TABLE IF NOT EXISTS ago_links (sender text REFERENCES ago_users ON DELETE CASCADE, receiver text REFERENCES ago_users ON DELETE CASCADE, accepted boolean DEFAULT false, PRIMARY KEY(sender,receiver));
     CREATE TABLE IF NOT EXISTS ago_logs (at timestamptz DEFAULT now(), actor text, action text);''')
+    db('CREATE INDEX IF NOT EXISTS ago_items_kind_owner ON ago_items(kind,owner); CREATE INDEX IF NOT EXISTS ago_links_receiver ON ago_links(receiver,accepted);')
     db('INSERT INTO ago_users(name,pw) VALUES(%s,%s) ON CONFLICT DO NOTHING',(ADMIN,ph.hash(st.secrets['ADMIN_BOOTSTRAP_PASSWORD'])))
 init()
 def log(u,a): db('INSERT INTO ago_logs(actor,action) VALUES(%s,%s)',(u,a))
@@ -82,6 +88,7 @@ if not u:
                     st.session_state.token=t;st.session_state.pop('pre',None);cm.set('ago_session',t,expires_at=datetime.now(timezone.utc)+timedelta(hours=12),key='set_session');log(name,'ログイン');st.success('認証完了。ホームを開いてください。');st.button('ホームへ');st.stop()
             fail(name);st.error('認証コードまたは新パスワードを確認してください')
     st.stop()
+@lru_cache(maxsize=None)
 def peers():return sorted(set(r[0] for r in db('SELECT CASE WHEN sender=%s THEN receiver ELSE sender END FROM ago_links WHERE accepted AND (sender=%s OR receiver=%s)',(u,u,u),True)))
 def put(kind,data,id=None,owner=None):
     id=id or secrets.token_hex(16);db('INSERT INTO ago_items VALUES(%s,%s,%s,%s) ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data WHERE ago_items.owner=EXCLUDED.owner AND ago_items.kind=EXCLUDED.kind',(id,owner or u,kind,Jsonb(data)));return id
@@ -89,26 +96,32 @@ def items(kind):return db('SELECT id,owner,data FROM ago_items WHERE kind=%s AND
 def visible(row):
     _,o,d=row;return o==u or (not d.get('private',True) and (not d.get('shared') or u in d['shared']))
 def delete(id):db('DELETE FROM ago_items WHERE id=%s AND owner=%s',(id,u));st.rerun()
+@lru_cache(maxsize=None)
+def profiles():
+    return dict(db("SELECT owner,data FROM ago_items WHERE kind='profile' AND owner=ANY(%s)",(peers()+[u],),True))
+@lru_cache(maxsize=None)
 def profile(name):
-    r=db("SELECT data FROM ago_items WHERE owner=%s AND kind='profile'",(name,),True)
-    return r[0][0] if r else {}
+    return profiles().get(name,{})
 def avatar(name):
     pic=profile(name).get('photo','')
     return '<img class="avatar" src="data:image/jpeg;base64,'+pic+'">' if re.fullmatch(r'[A-Za-z0-9+/=]+',pic) else '<span class="avatar silhouette">👤</span>'
 def room_id(members,event=None):return hashlib.sha256(json.dumps([sorted(members),event]).encode()).hexdigest()
+@lru_cache(maxsize=None)
 def messages():
     out=[]; allowed=set(peers())|{u}
+    all_links=db('SELECT sender,receiver FROM ago_links WHERE accepted AND sender=ANY(%s) AND receiver=ANY(%s)',(list(allowed),list(allowed)),True)
+    pairs={frozenset(x) for x in all_links}
+    events={r[0] for r in items('event') if visible(r)}
     for i,o,d in items('chat'):
         members=sorted(set(d.get('members',[o,d.get('to')]))-{None})
         if u not in members or o not in members or not set(members)<=allowed:continue
         # All participants must remain mutually approved.
-        links=db('SELECT sender,receiver FROM ago_links WHERE accepted AND sender=ANY(%s) AND receiver=ANY(%s)',(members,members),True)
-        pairs={frozenset(x) for x in links}
         if any(frozenset((a,b)) not in pairs for j,a in enumerate(members) for b in members[j+1:]):continue
         event=d.get('event')
-        if event and not any(r[0]==event and visible(r) for r in items('event')):continue
+        if event and event not in events:continue
         out.append((i,o,d,members,room_id(members,event)))
     return sorted(out,key=lambda r:(r[2].get('at',''),r[0]))
+@lru_cache(maxsize=None)
 def read_ids():
     return {r[0] for r in db("SELECT data->>'message' FROM ago_items WHERE owner=%s AND kind='read'",(u,),True)}
 def chat(target,event=None):
@@ -117,11 +130,26 @@ def chat(target,event=None):
     links=db('SELECT sender,receiver FROM ago_links WHERE accepted AND sender=ANY(%s) AND receiver=ANY(%s)',(members,members),True)
     if any(frozenset((a,b)) not in {frozenset(x) for x in links} for j,a in enumerate(members) for b in members[j+1:]):st.error('全員が互いに共有承認済みである必要があります');return
     rid=room_id(members,event);seen=read_ids()
-    st.markdown('<style>.avatar{width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none}.silhouette{display:inline-flex;align-items:center;justify-content:center;background:#64748b}.msg{display:flex;gap:8px;align-items:flex-start;margin:12px 0}.msg.mine{flex-direction:row-reverse}.bubble{max-width:78%;padding:10px 14px;border-radius:16px;background:#334155;color:white;overflow-wrap:anywhere;white-space:pre-wrap}.mine .bubble{background:#176b59}.meta{font-size:11px;opacity:.8}</style>',unsafe_allow_html=True)
-    for i,o,d,_,r in messages():
-        if r!=rid:continue
-        st.markdown(f'<div class="msg {"mine" if o==u else ""}">{avatar(o)}<div class="bubble"><div class="meta">{html.escape(o)} {html.escape(profile(o).get("status",""))} · {html.escape(d["at"][:16].replace("T"," "))}</div>{html.escape(d["text"])}</div></div>',unsafe_allow_html=True)
-        if o!=u and i not in seen:put('read',{'message':i},hashlib.sha256((u+i).encode()).hexdigest())
+    st.markdown('<style>.avatar{width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none}.silhouette{display:inline-flex;align-items:center;justify-content:center;background:#64748b}.msg{display:flex;gap:8px;align-items:flex-start;margin:12px 0}.msg.mine{flex-direction:row-reverse}.bubble{max-width:78%;padding:10px 14px;border-radius:16px;background:#343746;color:white;overflow-wrap:anywhere;white-space:pre-wrap}.mine .bubble{background:#454b91}.meta{font-size:11px;opacity:.8}</style>',unsafe_allow_html=True)
+    history=[r for r in messages() if r[4]==rid]
+    limit=st.session_state.get('limit'+rid,40)
+    if len(history)>limit and st.button('以前のメッセージを表示',key='more'+rid):
+        st.session_state['limit'+rid]=limit+40;st.rerun()
+    for i,o,d,_,r in history[-limit:]:
+        st.markdown(f'<div class="msg {"mine" if o==u else ""}">{avatar(o)}<div class="bubble"><div class="meta">{html.escape(o)} {html.escape(profile(o).get("status",""))} · {html.escape(d["at"][:16].replace("T"," "))}</div>{html.escape(d["text"])}{" <small>（編集済み）</small>" if d.get("edited") else ""}</div></div>',unsafe_allow_html=True)
+        if o==u:
+            with st.popover('⋯',use_container_width=False):
+                with st.form('editmsg'+i):
+                    edited=st.text_area('メッセージを編集',d['text'],max_chars=4000)
+                    if st.form_submit_button('変更を保存') and edited.strip():
+                        db("UPDATE ago_items SET data=data || %s WHERE id=%s AND owner=%s AND kind='chat'",(Jsonb({'text':edited,'edited':now().isoformat()}),i,u));st.rerun()
+                confirm=st.checkbox('削除を確認',key='confirm'+i)
+                if st.button('削除',key='deletechat'+i,disabled=not confirm):
+                    db("DELETE FROM ago_items WHERE id=%s AND owner=%s AND kind='chat'",(i,u));st.rerun()
+    unread=[(hashlib.sha256((u+i).encode()).hexdigest(),u,'read',Jsonb({'message':i})) for i,o,d,_,r in history if o!=u and i not in seen]
+    if unread:
+        with pool().connection() as c:
+            with c.cursor() as cur:cur.executemany('INSERT INTO ago_items VALUES(%s,%s,%s,%s) ON CONFLICT DO NOTHING',unread)
     with st.form('chat'+rid,clear_on_submit=True):
         msg=st.text_area('メッセージ',max_chars=4000);send=st.form_submit_button('送信',use_container_width=True)
     if send and msg.strip():put('chat',dict(members=members,event=event,text=msg,at=now().isoformat(),to=next(x for x in members if x!=u)));st.rerun()
@@ -174,16 +202,27 @@ elif page=='共有':
         if b==u and not ok and d.button('承認',key=a+b):db('UPDATE ago_links SET accepted=true WHERE sender=%s AND receiver=%s',(a,b));st.rerun()
         if e.button('解除 / 拒否',key='del'+a+b):db('DELETE FROM ago_links WHERE (sender=%s AND receiver=%s) OR (sender=%s AND receiver=%s)',(a,b,b,a));st.rerun()
 elif page=='チャット':
-    st.button('新着を更新')
-    rooms={r[4]:r for r in messages() if not r[2].get('event')};seen=read_ids()
-    for rid,(_,o,d,members,_) in reversed(list(rooms.items())):
-        label=' / '.join(x for x in members if x!=u);n=sum(r[4]==rid and r[1]!=u and r[0] not in seen for r in messages())
-        if st.button(label+(f'  🔴 {n}' if n else '')+' — '+d['text'][:25],key=rid,use_container_width=True):st.session_state.chat_members=members;st.rerun()
-    with st.expander('＋ 新規チャット'):
-        chosen=st.multiselect('相手（複数選択でグループ）',peers())
-        if st.button('部屋を開く') and chosen:st.session_state.chat_members=chosen;st.rerun()
     if st.session_state.get('chat_members'):
-        members=st.session_state.chat_members;st.subheader(' / '.join(x for x in members if x!=u));chat(members)
+        members=st.session_state.chat_members
+        if st.button('‹ チャット一覧'):st.session_state.pop('chat_members');st.rerun()
+        st.subheader(' / '.join(x for x in members if x!=u));st.button('新着を更新');chat(members)
+    else:
+        st.button('新着を更新')
+        history=messages();seen=read_ids();rooms={r[4]:r for r in history if not r[2].get('event')}
+        counts={}
+        for i,o,d,m,r in history:
+            if o!=u and i not in seen:counts[r]=counts.get(r,0)+1
+        with st.expander('＋ 新規チャット'):
+            chosen=st.multiselect('相手（複数選択でグループ）',peers())
+            if st.button('部屋を開く') and chosen:st.session_state.chat_members=chosen;st.rerun()
+        query=st.text_input('チャットを検索',placeholder='名前・最新メッセージ')
+        for rid,(_,o,d,members,_) in reversed(list(rooms.items())):
+            label=' / '.join(x for x in members if x!=u);n=counts.get(rid,0)
+            if query.casefold() not in (label+' '+d['text']).casefold():continue
+            with st.container(border=True):
+                st.caption(d['at'][:16].replace('T',' ')+'  ·  '+('グループ' if len(members)>2 else '個人'))
+                if st.button(label+(f'  🔴 {n}' if n else ''),key=rid,use_container_width=True):st.session_state.chat_members=members;st.rerun()
+                st.caption(o+'：'+d['text'][:100])
 elif page=='管理者' and u==ADMIN:
     n=st.text_input('新規ユーザ名')
     def enroll_user(n):
@@ -278,13 +317,23 @@ elif page=='メモ帳':
 elif page=='電卓':
     components.html("""<style>body{margin:0;font-family:sans-serif}#calc{max-width:420px;margin:auto;background:#172c36;padding:12px;border-radius:16px}#screen{color:white;text-align:right;font-size:34px;padding:16px;overflow-wrap:anywhere;min-height:50px}.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}button{border:0;border-radius:10px;background:#e2e8f0;color:#172c36;font-size:24px;height:58px;cursor:pointer}button.op{background:#e2bd82}</style><div id="calc"><div id="screen">0</div><div class="keys" id="keys"></div></div><script>let value='0',acc=null,op=null,fresh=true;const screen=document.getElementById('screen');function apply(){let n=Number(value);if(acc===null)return n;return op==='+'?acc+n:op==='−'?acc-n:op==='×'?acc*n:acc/n}function press(k){if(k==='AC'){value='0';acc=null;op=null;fresh=true}else if(k==='⌫'){value=value.slice(0,-1)||'0'}else if(k==='±'){value=String(-Number(value))}else if(k==='%'){value=String(Number(value)/100)}else if(['+','−','×','÷','='].includes(k)){if(!fresh||k==='=')value=String(apply());acc=k==='='?null:Number(value);op=k==='='?null:k;fresh=true}else{if(fresh||!Number.isFinite(Number(value))){value='0';fresh=false}if(k==='.'&&!value.includes('.'))value+='.';else if(k!=='.'&&value.length<16)value=value==='0'?k:value+k}screen.textContent=value}for(let k of ['AC','±','%','÷','7','8','9','×','4','5','6','−','1','2','3','+','⌫','0','.','=']){let b=document.createElement('button');b.textContent=k;if(['÷','×','−','+','='].includes(k))b.className='op';b.onclick=()=>press(k);keys.appendChild(b)}</script>""",height=430)
 elif page in ['アラーム','タイマー','ストップウォッチ']:
+    CLOCK_HTML='<style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;color:white}main{background:#151515;border-radius:22px;padding:18px;max-width:480px;margin:auto}#face{position:relative;margin:14px auto;width: min(72vw,260px);aspect-ratio:1;display:grid;place-items:center}svg{position:absolute;width:100%;height:100%;transform:rotate(-90deg)}#display{font-size:clamp(30px,9vw,49px);font-weight:300;font-variant-numeric:tabular-nums;z-index:1}#inputs{display:flex;justify-content:center;gap:12px}label{text-align:center;font-size:13px;color:#bbb}input{display:block;width:65px;background:#292929;color:white;border:0;border-radius:10px;padding:10px;font-size:24px;text-align:center}nav{display:flex;justify-content:space-between;margin:18px 0}button{border:0;border-radius:50%;width:78px;height:78px;font-size:15px;background:#343434;color:white;cursor:pointer}#start{background:#153b26;color:#63e68c}#start.running{background:#49201e;color:#ff746b}#laps{max-height:105px;overflow:auto}#laps div{display:flex;justify-content:space-between;border-top:1px solid #444;padding:7px}small{color:#aaa} [hidden]{display:none!important}</style><main><div id="inputs"><label>時間<input id="hrs" type="number" min="0" max="99" value="0"></label><label>分<input id="mins" type="number" min="0" max="59" value="5"></label><label>秒<input id="secs" type="number" min="0" max="59" value="0"></label></div><div id="face"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="none" stroke="#353535" stroke-width="3"/><circle id="ring" cx="50" cy="50" r="46" fill="none" stroke="#ff9f0a" stroke-width="3" stroke-linecap="round" stroke-dasharray="289"/></svg><div id="display">00:00</div></div><nav><button id="left">リセット</button><button id="start">開始</button></nav><div id="laps"></div><small id="hint"></small></main><script>const mode=__MODE__,alarms=__ALARMS__,timer=mode===\'タイマー\',alarm=mode===\'アラーム\';let running=false,elapsed=0,base=0,duration=0,ctx,seen=new Set(),lapCount=0,lastLap=0;const $=id=>document.getElementById(id),start=$(\'start\'),left=$(\'left\'),inputs=$(\'inputs\'),display=$(\'display\'),ring=$(\'ring\'),laps=$(\'laps\');inputs.hidden=!timer;function sound(){if(!ctx)return;for(let i=0;i<3;i++){let o=ctx.createOscillator(),g=ctx.createGain();o.connect(g);g.connect(ctx.destination);o.frequency.value=880;g.gain.value=.12;o.start(ctx.currentTime+i*.45);o.stop(ctx.currentTime+i*.45+.3)}}function total(){return elapsed+(running?Date.now()-base:0)}function fmt(ms,cs=false){let n=Math.max(0,ms),s=Math.floor(n/1000),p=x=>String(x).padStart(2,\'0\');return (s>=3600?p(Math.floor(s/3600))+\':\':\'\')+p(Math.floor(s/60)%60)+\':\'+p(s%60)+(cs?\'.\'+p(Math.floor(n/10)%100):\'\')}function refresh(){start.textContent=alarm?(running?\'停止\':\'有効化\'):running?\'停止\':elapsed?\'再開\':\'開始\';start.classList.toggle(\'running\',running);left.textContent=alarm?\'試聴\':!timer&&running?\'ラップ\':\'リセット\';inputs.hidden=!timer||running||elapsed>0}start.onclick=()=>{ctx=ctx||new AudioContext();ctx.resume();if(running){elapsed=total();running=false}else{if(timer&&!elapsed){let val=(id,max)=>Math.min(max,Math.max(0,Math.floor(Number($(id).value)||0)));duration=(val(\'hrs\',99)*3600+val(\'mins\',59)*60+val(\'secs\',59))*1000;if(!duration)return}base=Date.now();running=true}refresh()};left.onclick=()=>{if(alarm){ctx=ctx||new AudioContext();ctx.resume().then(sound);return}if(!timer&&running){let t=total(),row=document.createElement(\'div\');row.innerHTML=\'<span>ラップ \'+(++lapCount)+\'</span><span>\'+fmt(t-lastLap,true)+\'</span>\';laps.prepend(row);lastLap=t}else{running=false;elapsed=0;duration=0;lastLap=0;lapCount=0;laps.textContent=\'\';refresh()}};$(\'hint\').textContent=alarm?\'この画面を開いた状態で有効化してください。\':timer?\'終了時に音が鳴ります。この画面を開いてください。\':\'ラップごとの経過時間を記録できます。\';function tick(){let e=total();if(alarm){let d=new Date(),t=new Intl.DateTimeFormat(\'en-GB\',{timeZone:\'Asia/Tokyo\',hour:\'2-digit\',minute:\'2-digit\',hourCycle:\'h23\'}).format(d),day=[\'Mon\',\'Tue\',\'Wed\',\'Thu\',\'Fri\',\'Sat\',\'Sun\'].indexOf(new Intl.DateTimeFormat(\'en-US\',{timeZone:\'Asia/Tokyo\',weekday:\'short\'}).format(d));display.textContent=t;if(running)for(let a of alarms){let k=d.toDateString()+a.time;if(t===a.time&&(!a.days.length||a.days.includes(day))&&!seen.has(k)){seen.add(k);sound()}}}else if(timer){let remain=duration?Math.max(0,duration-e):((+ $(\'hrs\').value*3600+ +$(\'mins\').value*60+ +$(\'secs\').value)*1000);display.textContent=fmt(Math.ceil(remain/1000)*1000);ring.style.strokeDashoffset=duration?289*(1-remain/duration):0;if(running&&e>=duration){running=false;elapsed=duration;sound();refresh();start.textContent=\'完了\';start.disabled=true}}else{display.textContent=fmt(e,true);ring.style.strokeDashoffset=289*(1-(e%60000)/60000)}};left.addEventListener(\'click\',()=>{if(!running)start.disabled=false});refresh();setInterval(tick, timer||alarm?100:30);tick()</script>'
+    alarms=[]
     if page=='アラーム':
-        t=st.time_input('時刻');days=st.multiselect('曜日（空欄は毎日）',list(range(7)),format_func=lambda x:'月火水木金土日'[x]);
-        if st.button('追加'):put('alarm',dict(time=t.strftime('%H:%M'),days=days));st.rerun()
-        alarms=[]
+        with st.expander('＋ アラームを追加'):
+            with st.form('alarmnew'):
+                t=st.time_input('時刻');label=st.text_input('ラベル','アラーム');days=st.multiselect('繰り返し（空欄は毎日）',list(range(7)),format_func=lambda x:'月火水木金土日'[x])
+                if st.form_submit_button('保存'):put('alarm',dict(time=t.strftime('%H:%M'),days=days,label=label,enabled=True));st.rerun()
         for i,o,d in items('alarm'):
-            if o==u:
-                alarms.append(d);st.write(d['time'],''.join('月火水木金土日'[x] for x in d['days']))
-                if st.button('削除',key=i):delete(i)
-    else:alarms=[]
-    components.html('''<style>button,input{padding:10px;margin:4px;font-size:16px}#display{font:bold 40px monospace;color:white;background:#172c36;border-radius:12px;padding:12px;text-align:center}#inputs{margin:10px 0}#inputs input{width:70px}</style><div id="display">00:00:00</div><div id="inputs"><label>分 <input id="mins" type="number" min="0" value="5"></label><label>秒 <input id="secs" type="number" min="0" max="59" value="0"></label></div><button id="start">開始 / 音を有効化</button><button id="pause">停止</button><button id="reset">リセット</button><button id="lap">ラップ</button><div id="laps"></div><script>const mode='''+json.dumps(page)+''',alarms='''+json.dumps(alarms)+''';let running=false,base=0,elapsed=0,duration=0,ctx,seen=new Set();function beep(){if(!ctx)return;let o=ctx.createOscillator(),g=ctx.createGain();o.connect(g);g.connect(ctx.destination);o.frequency.value=880;g.gain.value=.15;o.start();o.stop(ctx.currentTime+1.5)}function fmt(ms){let s=Math.max(0,Math.floor(ms/1000));return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':')}inputs.hidden=mode!=='タイマー';lap.hidden=mode!=='ストップウォッチ';start.onclick=()=>{ctx=ctx||new AudioContext();ctx.resume();if(running)return;if(mode==='タイマー'&&!elapsed)duration=(+mins.value*60+ +secs.value)*1000;base=Date.now();running=true};pause.onclick=()=>{if(running)elapsed+=Date.now()-base;running=false};reset.onclick=()=>{running=false;elapsed=0;duration=0;laps.textContent=''};lap.onclick=()=>{let p=document.createElement('p');p.textContent=display.textContent;laps.appendChild(p)};setInterval(()=>{let e=elapsed+(running?Date.now()-base:0);if(mode==='アラーム'){let d=new Date(),t=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(d),day=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Tokyo',weekday:'short'}).format(d));display.textContent=t;if(running)for(let a of alarms){let k=d.toDateString()+a.time;if(t===a.time&&(!a.days.length||a.days.includes(day))&&!seen.has(k)){seen.add(k);beep()}}}else if(mode==='タイマー'){display.textContent=fmt(duration-e);if(running&&e>=duration){running=false;elapsed=0;duration=0;beep()}}else display.textContent=fmt(e)},100)</script>''',height=350)
+            if o!=u:continue
+            with st.container(border=True):
+                c,e=st.columns([3,1]);c.markdown(f'<div style="background:#171717;color:white;font-size:38px;padding:8px;border-radius:12px">{html.escape(d["time"])}</div>',unsafe_allow_html=True);c.caption(d.get('label','アラーム')+' · '+(''.join('月火水木金土日'[x] for x in d['days']) or '毎日'))
+                enabled=e.toggle('オン',value=d.get('enabled',True),key='on'+i)
+                if enabled!=d.get('enabled',True):put('alarm',{**d,'enabled':enabled},i);st.rerun()
+                if enabled:alarms.append(d)
+                with st.expander('編集 / 削除'):
+                    with st.form('alarmedit'+i):
+                        t=st.time_input('時刻',datetime.strptime(d['time'],'%H:%M').time());label=st.text_input('ラベル',d.get('label','アラーム'));days=st.multiselect('繰り返し',list(range(7)),default=d['days'],format_func=lambda x:'月火水木金土日'[x])
+                        if st.form_submit_button('保存'):put('alarm',dict(time=t.strftime('%H:%M'),days=days,label=label,enabled=enabled),i);st.rerun()
+                    if st.button('削除',key=i):delete(i)
+    components.html(CLOCK_HTML.replace('__MODE__',json.dumps(page)).replace('__ALARMS__',json.dumps(alarms).replace('<','\\u003c')),height=540)

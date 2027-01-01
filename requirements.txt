@@ -8,3 +8,7 @@ streamlit-quill
 python-docx
 beautifulsoup4
 bleach
+
+psycopg-pool>=3.2,<4
+Pillow
+pandas
