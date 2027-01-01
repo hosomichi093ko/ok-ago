@@ -1,0 +1,10 @@
+streamlit>=1.42,<2
+psycopg[binary]>=3.2,<4
+argon2-cffi
+pyotp
+qrcode[pil]
+extra-streamlit-components
+streamlit-quill
+python-docx
+beautifulsoup4
+bleach
