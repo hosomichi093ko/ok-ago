@@ -8,6 +8,9 @@ from zoneinfo import ZoneInfo
 from docx import Document
 from bs4 import BeautifulSoup
 import bleach
+import base64
+import pandas as pd
+from PIL import Image, ImageOps
 import extra_streamlit_components as esc
 from streamlit_quill import st_quill
 st.set_page_config(page_title='OK-AGO',page_icon='▦',layout='wide')
@@ -34,7 +37,7 @@ def session(t):
     if not t:return None
     r=db('SELECT name FROM ago_sessions WHERE token=%s AND expires>now()',(digest(t),),True)
     return r[0][0] if r else None
-st.markdown('''<style>.block-container{max-width:1050px;padding-top:2rem} div.stButton>button{min-height:3rem;border-radius:12px} </style>''',unsafe_allow_html=True)
+st.markdown('''<style>.block-container{max-width:1050px;padding-top:2rem;padding-left:1rem;padding-right:1rem} @media(max-width:640px){.block-container{padding-top:3rem} div[data-testid="stHorizontalBlock"]{flex-wrap:nowrap!important;gap:4px} div[data-testid="stColumn"]{min-width:0!important;flex:1 1 0!important} div.stButton>button{padding:4px;font-size:13px;overflow-wrap:anywhere}} div.stButton>button{min-height:3rem;border-radius:12px} </style>''',unsafe_allow_html=True)
 if not st.session_state.get('started'):
     st.markdown('<div style="text-align:center;padding:12vh 0 4vh"><div style="font-size:72px;color:#b58b52">▦</div><h1>OK-AGO</h1><p>Small Tools, Better Days.</p></div>',unsafe_allow_html=True)
     if st.button('TAP TO START',use_container_width=True): st.session_state.started=True;st.rerun()
@@ -79,24 +82,53 @@ if not u:
                     st.session_state.token=t;st.session_state.pop('pre',None);cm.set('ago_session',t,expires_at=datetime.now(timezone.utc)+timedelta(hours=12),key='set_session');log(name,'ログイン');st.success('認証完了。ホームを開いてください。');st.button('ホームへ');st.stop()
             fail(name);st.error('認証コードまたは新パスワードを確認してください')
     st.stop()
-def peers():return [r[0] for r in db('SELECT CASE WHEN sender=%s THEN receiver ELSE sender END FROM ago_links WHERE accepted AND (sender=%s OR receiver=%s)',(u,u,u),True)]
+def peers():return sorted(set(r[0] for r in db('SELECT CASE WHEN sender=%s THEN receiver ELSE sender END FROM ago_links WHERE accepted AND (sender=%s OR receiver=%s)',(u,u,u),True)))
 def put(kind,data,id=None,owner=None):
     id=id or secrets.token_hex(16);db('INSERT INTO ago_items VALUES(%s,%s,%s,%s) ON CONFLICT(id) DO UPDATE SET data=EXCLUDED.data WHERE ago_items.owner=EXCLUDED.owner AND ago_items.kind=EXCLUDED.kind',(id,owner or u,kind,Jsonb(data)));return id
 def items(kind):return db('SELECT id,owner,data FROM ago_items WHERE kind=%s AND (owner=%s OR owner=ANY(%s))',(kind,u,peers()),True)
 def visible(row):
     _,o,d=row;return o==u or (not d.get('private',True) and (not d.get('shared') or u in d['shared']))
 def delete(id):db('DELETE FROM ago_items WHERE id=%s AND owner=%s',(id,u));st.rerun()
-def chat(target, event=None):
-    if target not in peers():return
-    for _,o,d in items('chat'):
-        if d.get('event')==event and ((o==u and d['to']==target) or (o==target and d['to']==u)):st.write(f"{o} · {d['at']}");st.write(d['text'])
-    with st.form('chat'+str(event)+target,clear_on_submit=True):
-        msg=st.text_area('メッセージ');send=st.form_submit_button('送信')
-    if send and msg.strip() and target in peers():put('chat',dict(to=target,event=event,text=msg,at=now().isoformat(timespec='minutes')));st.rerun()
+def profile(name):
+    r=db("SELECT data FROM ago_items WHERE owner=%s AND kind='profile'",(name,),True)
+    return r[0][0] if r else {}
+def avatar(name):
+    pic=profile(name).get('photo','')
+    return '<img class="avatar" src="data:image/jpeg;base64,'+pic+'">' if re.fullmatch(r'[A-Za-z0-9+/=]+',pic) else '<span class="avatar silhouette">👤</span>'
+def room_id(members,event=None):return hashlib.sha256(json.dumps([sorted(members),event]).encode()).hexdigest()
+def messages():
+    out=[]; allowed=set(peers())|{u}
+    for i,o,d in items('chat'):
+        members=sorted(set(d.get('members',[o,d.get('to')]))-{None})
+        if u not in members or o not in members or not set(members)<=allowed:continue
+        # All participants must remain mutually approved.
+        links=db('SELECT sender,receiver FROM ago_links WHERE accepted AND sender=ANY(%s) AND receiver=ANY(%s)',(members,members),True)
+        pairs={frozenset(x) for x in links}
+        if any(frozenset((a,b)) not in pairs for j,a in enumerate(members) for b in members[j+1:]):continue
+        event=d.get('event')
+        if event and not any(r[0]==event and visible(r) for r in items('event')):continue
+        out.append((i,o,d,members,room_id(members,event)))
+    return sorted(out,key=lambda r:(r[2].get('at',''),r[0]))
+def read_ids():
+    return {r[0] for r in db("SELECT data->>'message' FROM ago_items WHERE owner=%s AND kind='read'",(u,),True)}
+def chat(target,event=None):
+    members=sorted(set([u]+([target] if isinstance(target,str) else target)))
+    if len(members)<2 or not set(members)<=(set(peers())|{u}):return
+    links=db('SELECT sender,receiver FROM ago_links WHERE accepted AND sender=ANY(%s) AND receiver=ANY(%s)',(members,members),True)
+    if any(frozenset((a,b)) not in {frozenset(x) for x in links} for j,a in enumerate(members) for b in members[j+1:]):st.error('全員が互いに共有承認済みである必要があります');return
+    rid=room_id(members,event);seen=read_ids()
+    st.markdown('<style>.avatar{width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none}.silhouette{display:inline-flex;align-items:center;justify-content:center;background:#64748b}.msg{display:flex;gap:8px;align-items:flex-start;margin:12px 0}.msg.mine{flex-direction:row-reverse}.bubble{max-width:78%;padding:10px 14px;border-radius:16px;background:#334155;color:white;overflow-wrap:anywhere;white-space:pre-wrap}.mine .bubble{background:#176b59}.meta{font-size:11px;opacity:.8}</style>',unsafe_allow_html=True)
+    for i,o,d,_,r in messages():
+        if r!=rid:continue
+        st.markdown(f'<div class="msg {"mine" if o==u else ""}">{avatar(o)}<div class="bubble"><div class="meta">{html.escape(o)} {html.escape(profile(o).get("status",""))} · {html.escape(d["at"][:16].replace("T"," "))}</div>{html.escape(d["text"])}</div></div>',unsafe_allow_html=True)
+        if o!=u and i not in seen:put('read',{'message':i},hashlib.sha256((u+i).encode()).hexdigest())
+    with st.form('chat'+rid,clear_on_submit=True):
+        msg=st.text_area('メッセージ',max_chars=4000);send=st.form_submit_button('送信',use_container_width=True)
+    if send and msg.strip():put('chat',dict(members=members,event=event,text=msg,at=now().isoformat(),to=next(x for x in members if x!=u)));st.rerun()
 with st.sidebar:
     st.title('OK-AGO');st.caption('Small Tools, Better Days.');st.write(u)
     if st.button('ログアウト'):
-        db('DELETE FROM ago_sessions WHERE token=%s',(digest(token),));st.session_state.pop('token',None);cm.delete('ago_session');st.rerun()
+        db('DELETE FROM ago_sessions WHERE token=%s',(digest(token),));st.session_state.clear();cm.delete('ago_session');st.rerun()
     with st.expander('パスワード変更'):
         old=st.text_input('現在のPW',type='password');new=st.text_input('新PW',type='password')
         if st.button('変更'):
@@ -104,16 +136,35 @@ with st.sidebar:
             if verify(old,h) and len(new)>=12:db('UPDATE ago_users SET pw=%s WHERE name=%s',(ph.hash(new),u));db('DELETE FROM ago_sessions WHERE name=%s',(u,));st.rerun()
             else:st.error('入力を確認してください')
     if st.button('ホーム'):st.session_state.page='ホーム';st.rerun()
-menus=['カレンダー','アラーム','ストップウォッチ','タイマー','電卓','チャット','メモ帳','共有']+(['管理者'] if u==ADMIN else [])
+menus=['カレンダー','アラーム','ストップウォッチ','タイマー','電卓','チャット','メモ帳','共有','アカウント設定']+(['管理者'] if u==ADMIN else [])
 page=st.session_state.get('page','ホーム')
 if page=='ホーム':
+    unread=[r for r in messages() if r[1]!=u and r[0] not in read_ids()]
+    requests=db('SELECT sender FROM ago_links WHERE receiver=%s AND NOT accepted',(u,),True)
+    st.button('通知を更新',key='refresh_home')
     st.title('OK-AGO');st.caption('Small Tools, Better Days.')
     for i in range(0,len(menus),2):
         for col,m in zip(st.columns(2),menus[i:i+2]):
-            if col.button(m,use_container_width=True):st.session_state.page=m;st.rerun()
+            if col.button(m+(f'  🔴 {len(unread)}' if m=='チャット' and unread else f'  🔴 {len(requests)}' if m=='共有' and requests else ''),use_container_width=True):st.session_state.page=m;st.rerun()
+    st.subheader('通知')
+    for _,o,d,_,_ in reversed(unread):st.info(f'{o}：チャット — {d["text"][:100]}')
+    for (o,) in requests:st.info(f'{o}：共有申請')
+    if not unread and not requests:st.caption('新着通知はありません')
     st.stop()
+if st.button('⌂ ホームへ戻る',use_container_width=True):st.session_state.page='ホーム';st.rerun()
 st.title(page)
-if page=='共有':
+if page=='アカウント設定':
+    d=profile(u);st.markdown('<style>.avatar{width:90px;height:90px;border-radius:50%;object-fit:cover}</style>'+avatar(u),unsafe_allow_html=True)
+    photo=st.file_uploader('顔写真',type=['jpg','jpeg','png','webp']);status=st.text_input('ひとこと',d.get('status',''),max_chars=100);remove=st.checkbox('写真を削除')
+    if st.button('保存'):
+        try:
+            pic=d.get('photo','')
+            if photo and not remove:
+                if photo.size>5_000_000:raise ValueError('画像は5MB以下にしてください')
+                im=ImageOps.exif_transpose(Image.open(photo)).convert('RGB');im.thumbnail((256,256));buf=io.BytesIO();im.save(buf,format='JPEG',quality=85);pic=base64.b64encode(buf.getvalue()).decode()
+            put('profile',dict(photo='' if remove else pic,status=status),hashlib.sha256(('profile:'+u).encode()).hexdigest());st.rerun()
+        except Exception:st.error('画像を確認してください（5MB以下）')
+elif page=='共有':
     target=st.text_input('共有したいユーザ名')
     if st.button('申請') and target!=u:
         if db('SELECT 1 FROM ago_users WHERE name=%s',(target,),True):db('INSERT INTO ago_links VALUES(%s,%s,false) ON CONFLICT DO NOTHING',(u,target));st.success('申請しました')
@@ -123,8 +174,16 @@ if page=='共有':
         if b==u and not ok and d.button('承認',key=a+b):db('UPDATE ago_links SET accepted=true WHERE sender=%s AND receiver=%s',(a,b));st.rerun()
         if e.button('解除 / 拒否',key='del'+a+b):db('DELETE FROM ago_links WHERE (sender=%s AND receiver=%s) OR (sender=%s AND receiver=%s)',(a,b,b,a));st.rerun()
 elif page=='チャット':
-    p=st.selectbox('相手',peers(),index=None)
-    if p:chat(p)
+    st.button('新着を更新')
+    rooms={r[4]:r for r in messages() if not r[2].get('event')};seen=read_ids()
+    for rid,(_,o,d,members,_) in reversed(list(rooms.items())):
+        label=' / '.join(x for x in members if x!=u);n=sum(r[4]==rid and r[1]!=u and r[0] not in seen for r in messages())
+        if st.button(label+(f'  🔴 {n}' if n else '')+' — '+d['text'][:25],key=rid,use_container_width=True):st.session_state.chat_members=members;st.rerun()
+    with st.expander('＋ 新規チャット'):
+        chosen=st.multiselect('相手（複数選択でグループ）',peers())
+        if st.button('部屋を開く') and chosen:st.session_state.chat_members=chosen;st.rerun()
+    if st.session_state.get('chat_members'):
+        members=st.session_state.chat_members;st.subheader(' / '.join(x for x in members if x!=u));chat(members)
 elif page=='管理者' and u==ADMIN:
     n=st.text_input('新規ユーザ名')
     def enroll_user(n):
@@ -137,7 +196,7 @@ elif page=='管理者' and u==ADMIN:
         if st.button('PW・二要素認証リセット'):
             db('UPDATE ago_users SET pw=%s,otp=NULL,pending=NULL,fresh=true,last_otp=-1,failures=0,blocked=NULL WHERE name=%s',(ph.hash(n),n));db('DELETE FROM ago_sessions WHERE name=%s',(n,));db("DELETE FROM ago_items WHERE owner=%s AND kind='enroll'",(n,));enroll_user(n);log(u,'リセット '+n)
         if st.button('ユーザ削除'):db('DELETE FROM ago_users WHERE name=%s',(n,));log(u,'削除 '+n);st.rerun()
-    st.dataframe(db('SELECT at,actor,action FROM ago_logs ORDER BY at DESC LIMIT 500',fetch=True))
+    st.dataframe(pd.DataFrame(db('SELECT at,actor,action FROM ago_logs ORDER BY at DESC LIMIT 500',fetch=True),columns=['日時','ユーザ名','操作内容']),hide_index=True,use_container_width=True)
 elif page=='カレンダー':
     today=now().date(); month=st.date_input('表示月',today); selected=st.session_state.get('day',today)
     rows=[r for r in items('event') if visible(r)]
@@ -154,11 +213,15 @@ elif page=='カレンダー':
             return False
         return delta<=span
     if st.button('＋ 予定登録'):st.session_state.edit_event='new'
+    palette=['#176b59','#345ca8','#a34d27','#8553a1','#a02d58','#526b24','#087c91']
+    owners=sorted({o for _,o,_ in rows}|{u});colors={o:palette[j%len(palette)] for j,o in enumerate(owners)}
+    st.markdown(' '.join(f'<span style="background:{colors[o]};color:white;padding:3px 7px;border-radius:5px">{html.escape(o)}</span>' for o in owners),unsafe_allow_html=True)
     for c,w in zip(st.columns(7),['月','火','水','木','金','土','日']):c.caption(w)
     for week in calendar.Calendar().monthdatescalendar(month.year,month.month):
         for c,day in zip(st.columns(7),week):
-            count=sum(occurs(d,day) for _,_,d in rows)
-            if c.button(f'{day.day}'+(f' · {count}' if count else ''),key=str(day),disabled=day.month!=month.month,use_container_width=True):st.session_state.day=day;st.rerun()
+            if c.button(str(day.day),key=str(day),disabled=day.month!=month.month,use_container_width=True):st.session_state.day=day;st.rerun()
+            if day.month==month.month:
+                c.markdown(''.join(f'<div style="background:{colors[o]};color:white;font-size:11px;line-height:1.3;padding:3px;margin:2px 0;border-radius:4px;overflow-wrap:anywhere">{html.escape(d["title"])}</div>' for _,o,d in rows if occurs(d,day)),unsafe_allow_html=True)
     st.subheader(str(selected)+' の予定')
     for id,o,d in rows:
         if occurs(d,selected):
@@ -213,15 +276,7 @@ elif page=='メモ帳':
         st.caption('Pythonはブラウザ内で実行します。サーバーのデータにはアクセスできません。')
         components.html('''<textarea id="code" style="width:95%;height:120px">print("Hello, OK-AGO!")</textarea><button id="run">実行</button><pre id="out"></pre><script>let w;document.getElementById('run').onclick=()=>{if(w)w.terminate();let src=`onmessage=async e=>{try{importScripts('https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.js');let p=await loadPyodide();p.setStdout({batched:s=>postMessage(s)});p.setStderr({batched:s=>postMessage(s)});let r=await p.runPythonAsync(e.data);if(r!==undefined)postMessage(String(r));}catch(e){postMessage(String(e))}}`;w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));out.textContent='';w.onmessage=e=>out.textContent+=e.data+'\\n';w.postMessage(code.value);setTimeout(()=>w.terminate(),30000)}</script>''',height=300)
 elif page=='電卓':
-    expr=st.text_input('計算式',placeholder='(12+3)*4')
-    def calc(n):
-        if isinstance(n,ast.Constant) and type(n.value) in (int,float):return n.value
-        if isinstance(n,ast.UnaryOp) and type(n.op) in (ast.UAdd,ast.USub):return calc(n.operand)*(1 if isinstance(n.op,ast.UAdd) else -1)
-        if isinstance(n,ast.BinOp) and type(n.op) in (ast.Add,ast.Sub,ast.Mult,ast.Div,ast.Mod):return {ast.Add:operator.add,ast.Sub:operator.sub,ast.Mult:operator.mul,ast.Div:operator.truediv,ast.Mod:operator.mod}[type(n.op)](calc(n.left),calc(n.right))
-        raise ValueError()
-    if st.button('＝'):
-        try:st.metric('結果',str(calc(ast.parse(expr[:200],mode='eval').body)))
-        except Exception:st.error('計算式を確認してください')
+    components.html("""<style>body{margin:0;font-family:sans-serif}#calc{max-width:420px;margin:auto;background:#172c36;padding:12px;border-radius:16px}#screen{color:white;text-align:right;font-size:34px;padding:16px;overflow-wrap:anywhere;min-height:50px}.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}button{border:0;border-radius:10px;background:#e2e8f0;color:#172c36;font-size:24px;height:58px;cursor:pointer}button.op{background:#e2bd82}</style><div id="calc"><div id="screen">0</div><div class="keys" id="keys"></div></div><script>let value='0',acc=null,op=null,fresh=true;const screen=document.getElementById('screen');function apply(){let n=Number(value);if(acc===null)return n;return op==='+'?acc+n:op==='−'?acc-n:op==='×'?acc*n:acc/n}function press(k){if(k==='AC'){value='0';acc=null;op=null;fresh=true}else if(k==='⌫'){value=value.slice(0,-1)||'0'}else if(k==='±'){value=String(-Number(value))}else if(k==='%'){value=String(Number(value)/100)}else if(['+','−','×','÷','='].includes(k)){if(!fresh||k==='=')value=String(apply());acc=k==='='?null:Number(value);op=k==='='?null:k;fresh=true}else{if(fresh||!Number.isFinite(Number(value))){value='0';fresh=false}if(k==='.'&&!value.includes('.'))value+='.';else if(k!=='.'&&value.length<16)value=value==='0'?k:value+k}screen.textContent=value}for(let k of ['AC','±','%','÷','7','8','9','×','4','5','6','−','1','2','3','+','⌫','0','.','=']){let b=document.createElement('button');b.textContent=k;if(['÷','×','−','+','='].includes(k))b.className='op';b.onclick=()=>press(k);keys.appendChild(b)}</script>""",height=430)
 elif page in ['アラーム','タイマー','ストップウォッチ']:
     if page=='アラーム':
         t=st.time_input('時刻');days=st.multiselect('曜日（空欄は毎日）',list(range(7)),format_func=lambda x:'月火水木金土日'[x]);
@@ -232,4 +287,4 @@ elif page in ['アラーム','タイマー','ストップウォッチ']:
                 alarms.append(d);st.write(d['time'],''.join('月火水木金土日'[x] for x in d['days']))
                 if st.button('削除',key=i):delete(i)
     else:alarms=[]
-    components.html('''<style>button,input{padding:10px;margin:4px;font-size:16px}#display{font: bold 40px monospace}</style><div id="display">00:00:00</div><div id="inputs"><input id="mins" type="number" min="0" value="5">分 <input id="secs" type="number" min="0" max="59" value="0">秒</div><button id="start">開始 / 音を有効化</button><button id="pause">停止</button><button id="reset">リセット</button><button id="lap">ラップ</button><div id="laps"></div><script>const mode='''+json.dumps(page)+''',alarms='''+json.dumps(alarms)+''';let running=false,base=0,elapsed=0,duration=0,ctx,seen=new Set();function beep(){if(!ctx)return;let o=ctx.createOscillator(),g=ctx.createGain();o.connect(g);g.connect(ctx.destination);o.frequency.value=880;g.gain.value=.15;o.start();o.stop(ctx.currentTime+1.5)}function fmt(ms){let s=Math.max(0,Math.floor(ms/1000));return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':')}inputs.hidden=mode!=='タイマー';lap.hidden=mode!=='ストップウォッチ';start.onclick=()=>{ctx=ctx||new AudioContext();ctx.resume();if(running)return;if(mode==='タイマー'&&!elapsed)duration=(+mins.value*60+ +secs.value)*1000;base=Date.now();running=true};pause.onclick=()=>{if(running)elapsed+=Date.now()-base;running=false};reset.onclick=()=>{running=false;elapsed=0;duration=0;laps.textContent=''};lap.onclick=()=>{let p=document.createElement('p');p.textContent=display.textContent;laps.appendChild(p)};setInterval(()=>{let e=elapsed+(running?Date.now()-base:0);if(mode==='アラーム'){let d=new Date(),t=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(d),day=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Tokyo',weekday:'short'}).format(d));display.textContent=t;if(running)for(let a of alarms){let k=d.toDateString()+a.time;if(t===a.time&&(!a.days.length||a.days.includes(day))&&!seen.has(k)){seen.add(k);beep()}}}else if(mode==='タイマー'){display.textContent=fmt(duration-e);if(running&&e>=duration){running=false;elapsed=0;duration=0;beep()}}else display.textContent=fmt(e)},100)</script>''',height=350)
+    components.html('''<style>button,input{padding:10px;margin:4px;font-size:16px}#display{font:bold 40px monospace;color:white;background:#172c36;border-radius:12px;padding:12px;text-align:center}#inputs{margin:10px 0}#inputs input{width:70px}</style><div id="display">00:00:00</div><div id="inputs"><label>分 <input id="mins" type="number" min="0" value="5"></label><label>秒 <input id="secs" type="number" min="0" max="59" value="0"></label></div><button id="start">開始 / 音を有効化</button><button id="pause">停止</button><button id="reset">リセット</button><button id="lap">ラップ</button><div id="laps"></div><script>const mode='''+json.dumps(page)+''',alarms='''+json.dumps(alarms)+''';let running=false,base=0,elapsed=0,duration=0,ctx,seen=new Set();function beep(){if(!ctx)return;let o=ctx.createOscillator(),g=ctx.createGain();o.connect(g);g.connect(ctx.destination);o.frequency.value=880;g.gain.value=.15;o.start();o.stop(ctx.currentTime+1.5)}function fmt(ms){let s=Math.max(0,Math.floor(ms/1000));return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':')}inputs.hidden=mode!=='タイマー';lap.hidden=mode!=='ストップウォッチ';start.onclick=()=>{ctx=ctx||new AudioContext();ctx.resume();if(running)return;if(mode==='タイマー'&&!elapsed)duration=(+mins.value*60+ +secs.value)*1000;base=Date.now();running=true};pause.onclick=()=>{if(running)elapsed+=Date.now()-base;running=false};reset.onclick=()=>{running=false;elapsed=0;duration=0;laps.textContent=''};lap.onclick=()=>{let p=document.createElement('p');p.textContent=display.textContent;laps.appendChild(p)};setInterval(()=>{let e=elapsed+(running?Date.now()-base:0);if(mode==='アラーム'){let d=new Date(),t=new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Tokyo',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(d),day=['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].indexOf(new Intl.DateTimeFormat('en-US',{timeZone:'Asia/Tokyo',weekday:'short'}).format(d));display.textContent=t;if(running)for(let a of alarms){let k=d.toDateString()+a.time;if(t===a.time&&(!a.days.length||a.days.includes(day))&&!seen.has(k)){seen.add(k);beep()}}}else if(mode==='タイマー'){display.textContent=fmt(duration-e);if(running&&e>=duration){running=false;elapsed=0;duration=0;beep()}}else display.textContent=fmt(e)},100)</script>''',height=350)
