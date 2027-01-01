@@ -43,7 +43,12 @@ def session(t):
     if not t:return None
     r=db('SELECT name FROM ago_sessions WHERE token=%s AND expires>now()',(digest(t),),True)
     return r[0][0] if r else None
-st.markdown('''<style>.block-container{max-width:1050px;padding-top:2rem;padding-left:1rem;padding-right:1rem} @media(max-width:640px){.block-container{padding-top:3rem} div[data-testid="stHorizontalBlock"]{flex-wrap:nowrap!important;gap:4px} div[data-testid="stColumn"]{min-width:0!important;flex:1 1 0!important} div.stButton>button{padding:4px;font-size:13px;overflow-wrap:anywhere}} div.stButton>button{min-height:3rem;border-radius:12px} </style>''',unsafe_allow_html=True)
+st.markdown('''<style>
+.block-container{max-width:980px;padding:2.5rem 1.25rem 3rem} [data-testid="stAppViewContainer"]{background:linear-gradient(145deg,#f4f7fc,#eef2f8)}
+[data-testid="stHeader"]{background:rgba(244,247,252,.9)} h1,h2,h3{letter-spacing:-.035em;color:#172b4d} [data-testid="stMarkdownContainer"] p{line-height:1.55}
+[data-testid="stVerticalBlockBorderWrapper"]{border-radius:20px;background:#fff;box-shadow:0 3px 16px #253b6410} div.stButton>button,div.stFormSubmitButton>button,div.stDownloadButton>button{min-height:46px;border-radius:13px;border:1px solid #dbe4f1;background:#fff;color:#2454a4;font-weight:600;transition:background .15s} div.stButton>button:hover{background:#e7efff;border-color:#91b2ee} [data-testid="stForm"]{background:#fff;border-radius:20px} [data-baseweb="input"],[data-baseweb="select"]{border-radius:12px} [data-testid="stSidebar"]{background:#e8eef8} [data-testid="stAlert"]{border-radius:14px}
+@media(max-width:640px){.block-container{padding:3rem .8rem 2rem} div[data-testid="stHorizontalBlock"]{flex-wrap:nowrap!important;gap:5px} div[data-testid="stColumn"]{min-width:0!important;flex:1 1 0!important} div.stButton>button{padding:7px 3px;font-size:13px;overflow-wrap:anywhere}}
+</style>''',unsafe_allow_html=True)
 if not st.session_state.get('started'):
     st.markdown('<div style="text-align:center;padding:12vh 0 4vh"><div style="font-size:72px;color:#b58b52">▦</div><h1>OK-AGO</h1><p>Small Tools, Better Days.</p></div>',unsafe_allow_html=True)
     if st.button('TAP TO START',use_container_width=True): st.session_state.started=True;st.rerun()
@@ -153,6 +158,33 @@ def chat(target,event=None):
     with st.form('chat'+rid,clear_on_submit=True):
         msg=st.text_area('メッセージ',max_chars=4000);send=st.form_submit_button('送信',use_container_width=True)
     if send and msg.strip():put('chat',dict(members=members,event=event,text=msg,at=now().isoformat(),to=next(x for x in members if x!=u)));st.rerun()
+# Shared clock state survives navigation within the authenticated Streamlit session.
+if st.session_state.get('clock_owner')!=u:
+    for k in ('clock_timer','clock_watch','clock_notices','clock_seen'):
+        st.session_state.pop(k,None)
+    st.session_state.clock_owner=u
+clock_alarms=db("SELECT id,data FROM ago_items WHERE owner=%s AND kind='alarm'",(u,),True)
+@st.fragment(run_every=1)
+def clock_notifications():
+    if time.time()-st.session_state.get('clock_auth_check',0)>60:
+        if not session(token):st.rerun()
+        st.session_state.clock_auth_check=time.time()
+    n=now(); notices=st.session_state.setdefault('clock_notices',[]); seen=st.session_state.setdefault('clock_seen',{})
+    for aid,d in clock_alarms:
+        key=aid+':'+n.date().isoformat()+':'+d['time']
+        if d['time']==n.strftime('%H:%M') and (not d.get('days') or n.weekday() in d['days']) and key not in seen:
+            seen[key]=n.date().isoformat();notices.append(('アラーム',d.get('label','アラーム')+' '+d['time']))
+    for key in list(seen):
+        if seen[key]!=n.date().isoformat():del seen[key]
+    t=st.session_state.get('clock_timer',{})
+    if t.get('end') and time.time()>=t['end']:
+        t.update(end=None,remaining=0,done=True);notices.append(('タイマー','設定時間が終了しました'))
+    if notices:
+        for kind,msg in notices[-5:]:st.warning(kind+'：'+msg)
+        if st.button('通知を閉じる',key='clock_dismiss'):notices.clear();st.rerun(scope='fragment')
+        components.html("""<button id='play' style='border:0;border-radius:12px;padding:10px 18px;background:#2454a4;color:white'>通知音を再生</button><script>let c;function play(){try{c=c||new AudioContext();c.resume().then(()=>{for(let i=0;i<3;i++){let o=c.createOscillator(),g=c.createGain();o.connect(g);g.connect(c.destination);o.frequency.value=880;g.gain.value=.12;o.start(c.currentTime+i*.4);o.stop(c.currentTime+i*.4+.25)}})}catch(e){}}document.getElementById('play').onclick=play;play()</script>""",height=48)
+    elif t.get('end'):st.caption('◷ タイマー動作中')
+clock_notifications()
 with st.sidebar:
     st.title('OK-AGO');st.caption('Small Tools, Better Days.');st.write(u)
     if st.button('ログアウト'):
@@ -316,24 +348,55 @@ elif page=='メモ帳':
         components.html('''<textarea id="code" style="width:95%;height:120px">print("Hello, OK-AGO!")</textarea><button id="run">実行</button><pre id="out"></pre><script>let w;document.getElementById('run').onclick=()=>{if(w)w.terminate();let src=`onmessage=async e=>{try{importScripts('https://cdn.jsdelivr.net/pyodide/v0.27.7/full/pyodide.js');let p=await loadPyodide();p.setStdout({batched:s=>postMessage(s)});p.setStderr({batched:s=>postMessage(s)});let r=await p.runPythonAsync(e.data);if(r!==undefined)postMessage(String(r));}catch(e){postMessage(String(e))}}`;w=new Worker(URL.createObjectURL(new Blob([src],{type:'text/javascript'})));out.textContent='';w.onmessage=e=>out.textContent+=e.data+'\\n';w.postMessage(code.value);setTimeout(()=>w.terminate(),30000)}</script>''',height=300)
 elif page=='電卓':
     components.html("""<style>body{margin:0;font-family:sans-serif}#calc{max-width:420px;margin:auto;background:#172c36;padding:12px;border-radius:16px}#screen{color:white;text-align:right;font-size:34px;padding:16px;overflow-wrap:anywhere;min-height:50px}.keys{display:grid;grid-template-columns:repeat(4,1fr);gap:7px}button{border:0;border-radius:10px;background:#e2e8f0;color:#172c36;font-size:24px;height:58px;cursor:pointer}button.op{background:#e2bd82}</style><div id="calc"><div id="screen">0</div><div class="keys" id="keys"></div></div><script>let value='0',acc=null,op=null,fresh=true;const screen=document.getElementById('screen');function apply(){let n=Number(value);if(acc===null)return n;return op==='+'?acc+n:op==='−'?acc-n:op==='×'?acc*n:acc/n}function press(k){if(k==='AC'){value='0';acc=null;op=null;fresh=true}else if(k==='⌫'){value=value.slice(0,-1)||'0'}else if(k==='±'){value=String(-Number(value))}else if(k==='%'){value=String(Number(value)/100)}else if(['+','−','×','÷','='].includes(k)){if(!fresh||k==='=')value=String(apply());acc=k==='='?null:Number(value);op=k==='='?null:k;fresh=true}else{if(fresh||!Number.isFinite(Number(value))){value='0';fresh=false}if(k==='.'&&!value.includes('.'))value+='.';else if(k!=='.'&&value.length<16)value=value==='0'?k:value+k}screen.textContent=value}for(let k of ['AC','±','%','÷','7','8','9','×','4','5','6','−','1','2','3','+','⌫','0','.','=']){let b=document.createElement('button');b.textContent=k;if(['÷','×','−','+','='].includes(k))b.className='op';b.onclick=()=>press(k);keys.appendChild(b)}</script>""",height=430)
-elif page in ['アラーム','タイマー','ストップウォッチ']:
-    CLOCK_HTML='<style>body{margin:0;font-family:-apple-system,BlinkMacSystemFont,sans-serif;color:white}main{background:#151515;border-radius:22px;padding:18px;max-width:480px;margin:auto}#face{position:relative;margin:14px auto;width: min(72vw,260px);aspect-ratio:1;display:grid;place-items:center}svg{position:absolute;width:100%;height:100%;transform:rotate(-90deg)}#display{font-size:clamp(30px,9vw,49px);font-weight:300;font-variant-numeric:tabular-nums;z-index:1}#inputs{display:flex;justify-content:center;gap:12px}label{text-align:center;font-size:13px;color:#bbb}input{display:block;width:65px;background:#292929;color:white;border:0;border-radius:10px;padding:10px;font-size:24px;text-align:center}nav{display:flex;justify-content:space-between;margin:18px 0}button{border:0;border-radius:50%;width:78px;height:78px;font-size:15px;background:#343434;color:white;cursor:pointer}#start{background:#153b26;color:#63e68c}#start.running{background:#49201e;color:#ff746b}#laps{max-height:105px;overflow:auto}#laps div{display:flex;justify-content:space-between;border-top:1px solid #444;padding:7px}small{color:#aaa} [hidden]{display:none!important}</style><main><div id="inputs"><label>時間<input id="hrs" type="number" min="0" max="99" value="0"></label><label>分<input id="mins" type="number" min="0" max="59" value="5"></label><label>秒<input id="secs" type="number" min="0" max="59" value="0"></label></div><div id="face"><svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="none" stroke="#353535" stroke-width="3"/><circle id="ring" cx="50" cy="50" r="46" fill="none" stroke="#ff9f0a" stroke-width="3" stroke-linecap="round" stroke-dasharray="289"/></svg><div id="display">00:00</div></div><nav><button id="left">リセット</button><button id="start">開始</button></nav><div id="laps"></div><small id="hint"></small></main><script>const mode=__MODE__,alarms=__ALARMS__,timer=mode===\'タイマー\',alarm=mode===\'アラーム\';let running=false,elapsed=0,base=0,duration=0,ctx,seen=new Set(),lapCount=0,lastLap=0;const $=id=>document.getElementById(id),start=$(\'start\'),left=$(\'left\'),inputs=$(\'inputs\'),display=$(\'display\'),ring=$(\'ring\'),laps=$(\'laps\');inputs.hidden=!timer;function sound(){if(!ctx)return;for(let i=0;i<3;i++){let o=ctx.createOscillator(),g=ctx.createGain();o.connect(g);g.connect(ctx.destination);o.frequency.value=880;g.gain.value=.12;o.start(ctx.currentTime+i*.45);o.stop(ctx.currentTime+i*.45+.3)}}function total(){return elapsed+(running?Date.now()-base:0)}function fmt(ms,cs=false){let n=Math.max(0,ms),s=Math.floor(n/1000),p=x=>String(x).padStart(2,\'0\');return (s>=3600?p(Math.floor(s/3600))+\':\':\'\')+p(Math.floor(s/60)%60)+\':\'+p(s%60)+(cs?\'.\'+p(Math.floor(n/10)%100):\'\')}function refresh(){start.textContent=alarm?(running?\'停止\':\'有効化\'):running?\'停止\':elapsed?\'再開\':\'開始\';start.classList.toggle(\'running\',running);left.textContent=alarm?\'試聴\':!timer&&running?\'ラップ\':\'リセット\';inputs.hidden=!timer||running||elapsed>0}start.onclick=()=>{ctx=ctx||new AudioContext();ctx.resume();if(running){elapsed=total();running=false}else{if(timer&&!elapsed){let val=(id,max)=>Math.min(max,Math.max(0,Math.floor(Number($(id).value)||0)));duration=(val(\'hrs\',99)*3600+val(\'mins\',59)*60+val(\'secs\',59))*1000;if(!duration)return}base=Date.now();running=true}refresh()};left.onclick=()=>{if(alarm){ctx=ctx||new AudioContext();ctx.resume().then(sound);return}if(!timer&&running){let t=total(),row=document.createElement(\'div\');row.innerHTML=\'<span>ラップ \'+(++lapCount)+\'</span><span>\'+fmt(t-lastLap,true)+\'</span>\';laps.prepend(row);lastLap=t}else{running=false;elapsed=0;duration=0;lastLap=0;lapCount=0;laps.textContent=\'\';refresh()}};$(\'hint\').textContent=alarm?\'この画面を開いた状態で有効化してください。\':timer?\'終了時に音が鳴ります。この画面を開いてください。\':\'ラップごとの経過時間を記録できます。\';function tick(){let e=total();if(alarm){let d=new Date(),t=new Intl.DateTimeFormat(\'en-GB\',{timeZone:\'Asia/Tokyo\',hour:\'2-digit\',minute:\'2-digit\',hourCycle:\'h23\'}).format(d),day=[\'Mon\',\'Tue\',\'Wed\',\'Thu\',\'Fri\',\'Sat\',\'Sun\'].indexOf(new Intl.DateTimeFormat(\'en-US\',{timeZone:\'Asia/Tokyo\',weekday:\'short\'}).format(d));display.textContent=t;if(running)for(let a of alarms){let k=d.toDateString()+a.time;if(t===a.time&&(!a.days.length||a.days.includes(day))&&!seen.has(k)){seen.add(k);sound()}}}else if(timer){let remain=duration?Math.max(0,duration-e):((+ $(\'hrs\').value*3600+ +$(\'mins\').value*60+ +$(\'secs\').value)*1000);display.textContent=fmt(Math.ceil(remain/1000)*1000);ring.style.strokeDashoffset=duration?289*(1-remain/duration):0;if(running&&e>=duration){running=false;elapsed=duration;sound();refresh();start.textContent=\'完了\';start.disabled=true}}else{display.textContent=fmt(e,true);ring.style.strokeDashoffset=289*(1-(e%60000)/60000)}};left.addEventListener(\'click\',()=>{if(!running)start.disabled=false});refresh();setInterval(tick, timer||alarm?100:30);tick()</script>'
-    alarms=[]
-    if page=='アラーム':
-        with st.expander('＋ アラームを追加'):
-            with st.form('alarmnew'):
-                t=st.time_input('時刻');label=st.text_input('ラベル','アラーム');days=st.multiselect('繰り返し（空欄は毎日）',list(range(7)),format_func=lambda x:'月火水木金土日'[x])
-                if st.form_submit_button('保存'):put('alarm',dict(time=t.strftime('%H:%M'),days=days,label=label,enabled=True));st.rerun()
-        for i,o,d in items('alarm'):
-            if o!=u:continue
-            with st.container(border=True):
-                c,e=st.columns([3,1]);c.markdown(f'<div style="background:#171717;color:white;font-size:38px;padding:8px;border-radius:12px">{html.escape(d["time"])}</div>',unsafe_allow_html=True);c.caption(d.get('label','アラーム')+' · '+(''.join('月火水木金土日'[x] for x in d['days']) or '毎日'))
-                enabled=e.toggle('オン',value=d.get('enabled',True),key='on'+i)
-                if enabled!=d.get('enabled',True):put('alarm',{**d,'enabled':enabled},i);st.rerun()
-                if enabled:alarms.append(d)
-                with st.expander('編集 / 削除'):
-                    with st.form('alarmedit'+i):
-                        t=st.time_input('時刻',datetime.strptime(d['time'],'%H:%M').time());label=st.text_input('ラベル',d.get('label','アラーム'));days=st.multiselect('繰り返し',list(range(7)),default=d['days'],format_func=lambda x:'月火水木金土日'[x])
-                        if st.form_submit_button('保存'):put('alarm',dict(time=t.strftime('%H:%M'),days=days,label=label,enabled=enabled),i);st.rerun()
-                    if st.button('削除',key=i):delete(i)
-    components.html(CLOCK_HTML.replace('__MODE__',json.dumps(page)).replace('__ALARMS__',json.dumps(alarms).replace('<','\\u003c')),height=540)
+elif page=='アラーム':
+    st.caption('登録すると自動的に動作します。時刻は日本時間です。')
+    with st.expander('＋ アラームを追加'):
+        with st.form('alarmnew'):
+            t=st.time_input('時刻');label=st.text_input('ラベル','アラーム');days=st.multiselect('繰り返し（空欄は毎日）',list(range(7)),format_func=lambda x:'月火水木金土日'[x])
+            if st.form_submit_button('保存'):put('alarm',dict(time=t.strftime('%H:%M'),days=days,label=label,enabled=True));st.rerun()
+    for i,d in sorted(clock_alarms,key=lambda x:x[1]['time']):
+        with st.container(border=True):
+            st.markdown(f'<div style="background:#151515;color:white;font-size:42px;font-weight:300;padding:16px;border-radius:16px">{html.escape(d["time"])}</div>',unsafe_allow_html=True)
+            st.caption(d.get('label','アラーム')+' · '+(''.join('月火水木金土日'[x] for x in d.get('days',[])) or '毎日'))
+            with st.expander('編集 / 削除'):
+                with st.form('alarmedit'+i):
+                    t=st.time_input('時刻',datetime.strptime(d['time'],'%H:%M').time());label=st.text_input('ラベル',d.get('label','アラーム'));days=st.multiselect('繰り返し',list(range(7)),default=d.get('days',[]),format_func=lambda x:'月火水木金土日'[x])
+                    if st.form_submit_button('保存'):put('alarm',dict(time=t.strftime('%H:%M'),days=days,label=label,enabled=True),i);st.rerun()
+                if st.button('削除',key=i):delete(i)
+elif page=='タイマー':
+    t=st.session_state.setdefault('clock_timer',{})
+    a,b,c=st.columns(3);h=a.number_input('時間',0,99,0,disabled=bool(t.get('end')));m=b.number_input('分',0,59,5,disabled=bool(t.get('end')));sec=c.number_input('秒',0,59,0,disabled=bool(t.get('end')))
+    @st.fragment(run_every=1)
+    def timer_face():
+        import math
+        left=max(0,math.ceil(t['end']-time.time())) if t.get('end') else t.get('remaining',h*3600+m*60+sec)
+        left=math.ceil(left)
+        ratio=min(1,left/max(1,t.get('duration',left)))
+        st.markdown(f'<div style="background:#151515;border-radius:24px;padding:22px;text-align:center"><svg viewBox="0 0 220 220" style="width:min(100%,260px)"><circle cx="110" cy="110" r="98" fill="none" stroke="#393939" stroke-width="5"/><circle cx="110" cy="110" r="98" fill="none" stroke="#ff9f0a" stroke-width="5" stroke-dasharray="{616*ratio} 616" transform="rotate(-90 110 110)"/><text x="110" y="120" text-anchor="middle" fill="white" font-size="32">{left//3600:02}:{left//60%60:02}:{left%60:02}</text></svg></div>',unsafe_allow_html=True)
+    timer_face()
+    a,b=st.columns(2)
+    if a.button('キャンセル',use_container_width=True):t.clear();st.rerun()
+    if b.button('一時停止' if t.get('end') else '再開' if t.get('remaining',0)>0 else '開始',use_container_width=True):
+        if t.get('end'):t.update(remaining=max(0,t['end']-time.time()),end=None)
+        else:
+            duration=t.get('remaining') or h*3600+m*60+sec
+            if duration:t.update(end=time.time()+duration,duration=t.get('duration') if t.get('remaining') else duration,done=False)
+        st.rerun()
+    st.caption('別のページを開いてもカウントを継続します。')
+elif page=='ストップウォッチ':
+    w=st.session_state.setdefault('clock_watch',dict(elapsed=0,start=None,laps=[]))
+    def elapsed():return w['elapsed']+(time.monotonic()-w['start'] if w['start'] is not None else 0)
+    def fmt(v):return f'{int(v)//60:02}:{int(v)%60:02}.{int(v*100)%100:02}'
+    @st.fragment(run_every=.2)
+    def watch_face():
+        st.markdown(f'<div style="background:#151515;color:white;font-size:clamp(36px,10vw,64px);font-weight:300;text-align:center;padding:45px 5px;border-radius:24px;font-variant-numeric:tabular-nums">{fmt(elapsed())}</div>',unsafe_allow_html=True)
+    watch_face();a,b=st.columns(2)
+    if a.button('ラップ' if w['start'] is not None else 'リセット',use_container_width=True):
+        if w['start'] is not None:w['laps'].append(elapsed())
+        else:w.update(elapsed=0,start=None,laps=[])
+        st.rerun()
+    if b.button('停止' if w['start'] is not None else '開始',use_container_width=True):
+        if w['start'] is not None:w.update(elapsed=elapsed(),start=None)
+        else:w['start']=time.monotonic()
+        st.rerun()
+    for i in reversed(range(len(w['laps']))):st.write(f"ラップ {i+1}　　{fmt(w['laps'][i]-(w['laps'][i-1] if i else 0))}")
